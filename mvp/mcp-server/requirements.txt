@@ -1,0 +1,3 @@
+# Runtime del MCP server cx-tools
+mcp[cli]>=1.2.0
+httpx>=0.27.0

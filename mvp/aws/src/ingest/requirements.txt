@@ -1,0 +1,2 @@
+# Ingest a proposito SIN dependencias: solo stdlib + boto3 (incluido en el
+# runtime de Lambda). Cold start minimo para la ruta sincrona del webhook.

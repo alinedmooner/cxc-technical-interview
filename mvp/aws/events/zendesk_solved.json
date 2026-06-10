@@ -1,0 +1,31 @@
+{
+  "version": "2.0",
+  "routeKey": "POST /webhooks/zendesk",
+  "rawPath": "/webhooks/zendesk",
+  "rawQueryString": "",
+  "headers": {
+    "content-type": "application/json",
+    "user-agent": "Zendesk Webhook",
+    "x-zendesk-webhook-signature": "MnpBk49dnITxoEDtZdgKjGr9G/UJPw2BP5XLYlZH8kw=",
+    "x-zendesk-webhook-signature-timestamp": "2026-06-09T19:59:37Z"
+  },
+  "requestContext": {
+    "accountId": "123456789012",
+    "apiId": "api-id",
+    "domainName": "api-id.execute-api.us-east-1.amazonaws.com",
+    "http": {
+      "method": "POST",
+      "path": "/webhooks/zendesk",
+      "protocol": "HTTP/1.1",
+      "sourceIp": "192.0.2.10",
+      "userAgent": "Zendesk Webhook"
+    },
+    "requestId": "id-example",
+    "routeKey": "POST /webhooks/zendesk",
+    "stage": "$default",
+    "time": "2026-06-09T19:59:37Z",
+    "timeEpoch": 1781035177861
+  },
+  "body": "{\"ticket_id\": \"12345\", \"customer_email\": \"cliente@mail.com\", \"order_id\": \"ORD-001\", \"status\": \"solved\", \"subject\": \"Problema con mi pedido\"}",
+  "isBase64Encoded": false
+}

@@ -1,0 +1,48 @@
+# Alternativa B (build-vs-buy): n8n self-hosted como contraste low-code del MVP serverless.
+# Arranque: docker compose up -d  ->  http://localhost:5678
+# NO contiene secretos: los tokens van en credenciales de n8n (cifradas en el volumen).
+services:
+  n8n:
+    # n8n 2.26.x al momento de escribir (2026-06). Sin tag se usa latest;
+    # para reproducibilidad conviene fijar el tag exacto que pruebes, p. ej.:
+    #   image: docker.n8n.io/n8nio/n8n:2.26.0
+    image: docker.n8n.io/n8nio/n8n
+    container_name: cxc-mvp-n8n
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      # Zona horaria de los nodos Schedule/Cron y del contenedor.
+      # El cliente opera en MX/CO/CL; se fija Bogota como referencia del MVP
+      # (pregunta abierta de discovery: zona horaria de negocio por pais).
+      - GENERIC_TIMEZONE=America/Bogota
+      - TZ=America/Bogota
+      # Exige permisos 0600 en el archivo de settings (donde vive la
+      # encryption key de las credenciales). Recomendado por n8n.
+      - N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS=true
+      # Task runners: ejecuta el codigo de los nodos Code en un proceso
+      # aislado (default moderno; explicito para que no dependa de la version).
+      - N8N_RUNNERS_ENABLED=true
+      #
+      # WEBHOOK_URL — OBLIGATORIA para recibir webhooks reales de Zendesk.
+      # Sin ella, las "Production URL" de los nodos Webhook apuntan a
+      # http://localhost:5678/... y Zendesk jamas podra entregar nada.
+      # Flujo: 1) cloudflared tunnel --url http://localhost:5678
+      #        2) copiar la URL https://<aleatorio>.trycloudflare.com
+      #        3) descomentar y pegar abajo   4) docker compose up -d (recrea)
+      # OJO: la opcion `n8n start --tunnel` fue ELIMINADA en n8n 2.0.
+      # - WEBHOOK_URL=https://<subdominio-aleatorio>.trycloudflare.com/
+      #
+      # Variables usadas por las expresiones {{ $env.* }} de los workflows
+      # plantilla (solo valores NO sensibles; los tokens van en credenciales):
+      # - ORDERS_API_BASE_URL=http://host.docker.internal:8000/api
+      # - ZENDESK_SUBDOMAIN=tu-subdominio
+    extra_hosts:
+      # Permite que el contenedor alcance servicios corriendo en el host Linux
+      # (orders API Laravel, MCP server del MVP) via host.docker.internal.
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - n8n_data:/home/node/.n8n
+
+volumes:
+  n8n_data:

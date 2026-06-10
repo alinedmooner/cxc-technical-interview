@@ -1,0 +1,4 @@
+# Dependencias de desarrollo/tests (no se instalan en el host MCP)
+-r requirements.txt
+pytest>=8.0.0
+respx>=0.22.0

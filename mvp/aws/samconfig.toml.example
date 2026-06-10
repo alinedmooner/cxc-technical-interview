@@ -1,0 +1,33 @@
+# Copiar a samconfig.toml y ajustar valores reales (samconfig.toml esta en
+# .gitignore: puede contener URLs/emails internos).
+version = 0.1
+
+[default.global.parameters]
+stack_name = "cxc-mvp"
+
+[default.build.parameters]
+cached = true
+parallel = true
+
+[default.validate.parameters]
+lint = true
+
+[default.deploy.parameters]
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+resolve_s3 = true
+region = "us-east-1"
+tags = "project=\"cxc-mvp\""
+parameter_overrides = [
+  "OrdersApiBaseUrl=https://orders.midominio.com/api",
+  "SesFromEmail=confirmaciones@midominio.com",
+  "ZendeskSubdomain=miempresa",
+  "ZendeskEmail=integraciones@miempresa.com",
+  "QualtricsSurveyUrl=",
+  "LogLevel=INFO",
+]
+
+[default.local_invoke.parameters]
+# Para sam local invoke del ingest sin SSM:
+#   sam local invoke IngestFunction -e events/zendesk_solved.json \
+#     --env-vars env.local.json

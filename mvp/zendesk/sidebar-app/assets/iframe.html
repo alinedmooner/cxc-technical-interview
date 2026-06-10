@@ -1,0 +1,99 @@
+<!doctype html>
+<!-- CXC - Estado de orden: iframe de la app en el sidebar del ticket. -->
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <title>CXC - Estado de orden</title>
+  <style>
+    /* CSS minimo inline: sin frameworks para mantener el MVP simple. */
+    body {
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px;
+      color: #2f3941;
+      margin: 0;
+      padding: 12px;
+      background: #fff;
+    }
+    h2 {
+      font-size: 14px;
+      margin: 0 0 10px;
+    }
+    dl {
+      display: grid;
+      grid-template-columns: max-content 1fr;
+      gap: 6px 10px;
+      margin: 0;
+    }
+    dt { color: #68737d; }
+    dd {
+      margin: 0;
+      font-weight: 600;
+      overflow-wrap: anywhere;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 10px;
+      font-weight: 600;
+      background: #e9ebed;
+      color: #2f3941;
+    }
+    .badge-delivered { background: #cce9d4; color: #186146; }
+    .badge-shipped   { background: #cce5ff; color: #144a75; }
+    .badge-pending   { background: #fff0cc; color: #703b15; }
+    .badge-cancelled { background: #ffd6d6; color: #8c232c; }
+    .badge-unknown   { background: #e9ebed; color: #49545c; }
+    .muted { color: #68737d; }
+    .error-box {
+      border: 1px solid #ffd6d6;
+      background: #fff5f5;
+      border-radius: 4px;
+      padding: 10px;
+    }
+    .error-box strong { color: #8c232c; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <h2>Estado de la orden</h2>
+
+  <!-- Cargando -->
+  <div id="loading">
+    <p class="muted">Consultando orden <span id="loading-order-id">…</span></p>
+  </div>
+
+  <!-- Error: orden no encontrada / API caida / app mal configurada -->
+  <div id="error" hidden>
+    <div class="error-box">
+      <strong id="error-message"></strong>
+      <p id="error-detail" class="muted"></p>
+    </div>
+  </div>
+
+  <!-- El ticket no tiene Order ID: fallback de display con el email -->
+  <div id="no-order" hidden>
+    <div class="error-box">
+      <strong>El ticket no tiene Order ID.</strong>
+      <p class="muted">
+        Solicitante: <span id="requester-email"></span><br>
+        Completa el campo "Order ID" del ticket para consultar la orden.
+      </p>
+    </div>
+  </div>
+
+  <!-- Orden encontrada -->
+  <div id="order" hidden>
+    <dl>
+      <dt>Orden</dt>      <dd id="order-id"></dd>
+      <dt>Estado</dt>     <dd><span id="order-status" class="badge"></span></dd>
+      <dt>Monto</dt>      <dd id="order-amount"></dd>
+      <dt>Cerrada</dt>    <dd id="order-closed-at"></dd>
+      <dt>Cliente</dt>    <dd id="order-email"></dd>
+    </dl>
+  </div>
+
+  <!-- ZAF SDK 2.0 y logica de la app -->
+  <script src="https://static.zdassets.com/zendesk_app_framework_sdk/2.0/zaf_sdk.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

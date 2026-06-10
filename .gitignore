@@ -1,0 +1,15 @@
+# Artefactos locales / generados
+__pycache__/
+*.pyc
+.pytest_cache/
+.phpunit.result.cache
+.venv/
+venv/
+node_modules/
+vendor/
+.env
+.claude/
+.DS_Store
+
+# Documento del enunciado (no se redistribuye)
+*.pdf

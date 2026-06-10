@@ -1,0 +1,326 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  cxc-mvp - Flujo asincrono de confirmacion post-cierre (Alternativa A).
+  Webhook de Zendesk (ticket SOLVED) -> HTTP API -> IngestFunction (verifica
+  firma HMAC) -> SQS cxc-mvp-ticket-events (+DLQ) -> WorkerFunction
+  (Orders API + SES + archivo en S3 + tag confirmacion_enviada en Zendesk),
+  con idempotencia en DynamoDB y alarma sobre la DLQ.
+
+# ---------------------------------------------------------------------------
+# Parametros: configuracion no sensible. Los SECRETOS viven en SSM Parameter
+# Store (SecureString) bajo /cxc-mvp/* y se leen en runtime (ver README).
+# ---------------------------------------------------------------------------
+Parameters:
+  OrdersApiBaseUrl:
+    Type: String
+    Description: "Base URL de la Orders API, p.ej. https://orders.midominio.com/api"
+  SesFromEmail:
+    Type: String
+    Description: "Remitente verificado en SES. En sandbox, verificar tambien los destinatarios."
+  ZendeskSubdomain:
+    Type: String
+    Description: "Subdominio de Zendesk (https://{subdominio}.zendesk.com)"
+  ZendeskEmail:
+    Type: String
+    Description: "Email del usuario de Zendesk duenio del API token (auth Basic {email}/token)"
+  QualtricsSurveyUrl:
+    Type: String
+    Default: ""
+    Description: "URL de la encuesta CSAT (Qualtrics). Vacio = no se incluye en el email."
+  LogLevel:
+    Type: String
+    Default: INFO
+    AllowedValues: [DEBUG, INFO, WARNING, ERROR]
+
+# ---------------------------------------------------------------------------
+# Globals: comun a todas las funciones. Runtime objetivo python3.13 sobre
+# Graviton (arm64) por precio/rendimiento.
+# ---------------------------------------------------------------------------
+Globals:
+  Function:
+    Runtime: python3.13
+    Architectures: [arm64]
+    MemorySize: 256
+    Tags:
+      project: cxc-mvp
+    Environment:
+      Variables:
+        LOG_LEVEL: !Ref LogLevel
+        POWERTOOLS_LOG_LEVEL: !Ref LogLevel
+
+Resources:
+  # -------------------------------------------------------------------------
+  # HTTP API (API Gateway v2): mas barata y rapida que REST API para un
+  # webhook. La firma se valida DENTRO de la Lambda (necesita el raw body).
+  # -------------------------------------------------------------------------
+  WebhookApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      Tags:
+        project: cxc-mvp
+
+  # -------------------------------------------------------------------------
+  # DLQ: mensajes veneno tras 3 intentos. 14 dias para diagnosticar/redrive.
+  # -------------------------------------------------------------------------
+  TicketEventsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: cxc-mvp-ticket-events-dlq
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+      Tags:
+        - Key: project
+          Value: cxc-mvp
+
+  # -------------------------------------------------------------------------
+  # Cola principal. VisibilityTimeout = 6x el timeout del worker (buena
+  # practica para no reentregar mientras la Lambda aun procesa).
+  # -------------------------------------------------------------------------
+  TicketEventsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: cxc-mvp-ticket-events
+      VisibilityTimeout: 720
+      MessageRetentionPeriod: 345600
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt TicketEventsDLQ.Arn
+        maxReceiveCount: 3
+      Tags:
+        - Key: project
+          Value: cxc-mvp
+
+  # -------------------------------------------------------------------------
+  # Idempotencia (Powertools Idempotency): PK "id" + TTL "expiration".
+  # -------------------------------------------------------------------------
+  IdempotencyTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: cxc-mvp-idempotency
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expiration
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+      Tags:
+        - Key: project
+          Value: cxc-mvp
+
+  # -------------------------------------------------------------------------
+  # Archivo de eventos de negocio (JSON por ticket). Acceso publico bloqueado
+  # y expiracion a 90 dias (guardrail de costo).
+  # -------------------------------------------------------------------------
+  EventsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "cxc-mvp-order-events-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-events
+            Status: Enabled
+            ExpirationInDays: 90
+      Tags:
+        - Key: project
+          Value: cxc-mvp
+
+  # -------------------------------------------------------------------------
+  # Log group de eventos de negocio. El worker escribe AQUI sus logs
+  # estructurados (LoggingConfig de Lambda apunta a este grupo). Retencion
+  # corta = guardrail de costo.
+  # -------------------------------------------------------------------------
+  OrderEventsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /cxc/order-events
+      RetentionInDays: 7
+      Tags:
+        - Key: project
+          Value: cxc-mvp
+
+  # -------------------------------------------------------------------------
+  # Ingest: recibe el webhook, verifica firma HMAC + anti-replay, valida el
+  # payload canonico y encola. Responde 202 en <1s (Zendesk corta a los 12s
+  # y reintenta: el endpoint es idempotente aguas abajo).
+  # Solo stdlib + boto3 del runtime (cold start minimo).
+  # -------------------------------------------------------------------------
+  IngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: cxc-mvp-ingest
+      CodeUri: src/ingest/
+      Handler: app.handler
+      Timeout: 5
+      MemorySize: 128
+      Environment:
+        Variables:
+          QUEUE_URL: !Ref TicketEventsQueue
+          ZENDESK_WEBHOOK_SECRET_PARAM: /cxc-mvp/zendesk/webhook-secret
+      Policies:
+        # ssm:GetParameter SOLO sobre el parametro del secret del webhook.
+        - Statement:
+            - Sid: ReadWebhookSecretParam
+              Effect: Allow
+              Action: ssm:GetParameter
+              Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cxc-mvp/zendesk/webhook-secret"
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt TicketEventsQueue.QueueName
+      Events:
+        ZendeskWebhook:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref WebhookApi
+            Method: POST
+            Path: /webhooks/zendesk
+
+  IngestLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${IngestFunction}"
+      RetentionInDays: 7
+      Tags:
+        - Key: project
+          Value: cxc-mvp
+
+  # -------------------------------------------------------------------------
+  # Worker: consume SQS en lotes de 10 con fallos parciales
+  # (ReportBatchItemFailures), idempotencia por ticket_id, llama a la Orders
+  # API, envia el email (SES v2), archiva el evento en S3 y marca el ticket
+  # en Zendesk con el tag confirmacion_enviada.
+  # Timeout 120s: tolera un retry honrando Retry-After (clamp 60s).
+  # -------------------------------------------------------------------------
+  WorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: cxc-mvp-worker
+      CodeUri: src/worker/
+      Handler: app.handler
+      Timeout: 120
+      MemorySize: 256
+      LoggingConfig:
+        LogGroup: !Ref OrderEventsLogGroup
+      Environment:
+        Variables:
+          POWERTOOLS_SERVICE_NAME: cxc-mvp-worker
+          ORDERS_API_BASE_URL: !Ref OrdersApiBaseUrl
+          ORDERS_API_TOKEN_PARAM: /cxc-mvp/orders-api/token
+          ZENDESK_API_TOKEN_PARAM: /cxc-mvp/zendesk/api-token
+          ZENDESK_SUBDOMAIN: !Ref ZendeskSubdomain
+          ZENDESK_EMAIL: !Ref ZendeskEmail
+          SES_FROM_EMAIL: !Ref SesFromEmail
+          EVENTS_BUCKET: !Ref EventsBucket
+          IDEMPOTENCY_TABLE: !Ref IdempotencyTable
+          QUALTRICS_SURVEY_URL: !Ref QualtricsSurveyUrl
+          LOG_GROUP: !Ref OrderEventsLogGroup
+      Policies:
+        # SES: solo SendEmail y solo si el From es la identidad verificada.
+        - Statement:
+            - Sid: SesSendOnlyFromVerifiedIdentity
+              Effect: Allow
+              Action: ses:SendEmail
+              Resource: !Sub "arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/*"
+              Condition:
+                StringEquals:
+                  ses:FromAddress: !Ref SesFromEmail
+        # DynamoDB: solo las acciones que usa Powertools Idempotency, en ESA tabla.
+        - Statement:
+            - Sid: IdempotencyTableAccess
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt IdempotencyTable.Arn
+        # S3: solo PutObject bajo el prefijo events/ del bucket de archivo.
+        - Statement:
+            - Sid: ArchiveEventsToS3
+              Effect: Allow
+              Action: s3:PutObject
+              Resource: !Sub "${EventsBucket.Arn}/events/*"
+        # SSM: solo los dos tokens de API que necesita el worker.
+        - Statement:
+            - Sid: ReadApiTokenParams
+              Effect: Allow
+              Action: ssm:GetParameter
+              Resource:
+                - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cxc-mvp/orders-api/token"
+                - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cxc-mvp/zendesk/api-token"
+      Events:
+        TicketEvents:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt TicketEventsQueue.Arn
+            BatchSize: 10
+            MaximumBatchingWindowInSeconds: 5
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+            ScalingConfig:
+              # Cap bajo a proposito: el cuello real es la cuota de SES
+              # (sandbox ~1 msg/s) y el rate limit de Zendesk.
+              MaximumConcurrency: 10
+
+  # -------------------------------------------------------------------------
+  # Alarma: >= 1 mensaje visible en la DLQ => hay mensajes veneno o fallos
+  # persistentes. (El MVP no incluye SNS; se agrega AlarmActions al pasar a
+  # produccion.)
+  # -------------------------------------------------------------------------
+  DlqMessagesAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: cxc-mvp-dlq-messages
+      AlarmDescription: "Hay mensajes en cxc-mvp-ticket-events-dlq: revisar y hacer redrive."
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt TicketEventsDLQ.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      Tags:
+        - Key: project
+          Value: cxc-mvp
+
+# ---------------------------------------------------------------------------
+# Outputs: lo que se necesita para configurar Zendesk y operar el stack.
+# ---------------------------------------------------------------------------
+Outputs:
+  WebhookUrl:
+    Description: URL a configurar en el webhook de Zendesk (POST)
+    Value: !Sub "https://${WebhookApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/webhooks/zendesk"
+  QueueName:
+    Description: Cola principal de eventos de ticket
+    Value: !GetAtt TicketEventsQueue.QueueName
+  DlqName:
+    Description: Dead-letter queue
+    Value: !GetAtt TicketEventsDLQ.QueueName
+  IdempotencyTableName:
+    Value: !Ref IdempotencyTable
+  EventsBucketName:
+    Value: !Ref EventsBucket
+  OrderEventsLogGroupName:
+    Value: !Ref OrderEventsLogGroup
+  IngestFunctionName:
+    Value: !Ref IngestFunction
+  WorkerFunctionName:
+    Value: !Ref WorkerFunction

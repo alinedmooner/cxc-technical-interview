@@ -1,0 +1,14 @@
+# Entorno local: nunca commitear secretos
+.env
+.env.*
+
+# Datos locales de n8n si alguien cambia el volumen por un bind mount
+n8n_data/
+.n8n/
+
+# Exports de credenciales de n8n: NUNCA versionar (menos aun --decrypted)
+credentials/
+*credentials*.json
+
+# Exports locales de workflows (se versionan a mano, revisados)
+workflows-export/

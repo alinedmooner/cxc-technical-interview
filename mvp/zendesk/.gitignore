@@ -1,0 +1,17 @@
+# Entorno virtual y caches de Python (provisioning/)
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Secretos locales
+.env
+.env.*
+!.env.example
+
+# Tooling de la ZAF app (sidebar-app/)
+node_modules/
+tmp/
+.zat/
+zcli.apps.config.json
+*.zip

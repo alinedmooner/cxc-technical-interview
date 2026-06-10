@@ -1,0 +1,92 @@
+# =====================================================================================
+# SNIPPET SAM del agente IA WISMO — para FUSIONAR en mvp/aws/template.yaml
+# =====================================================================================
+# NO es un template independiente: no tiene Transform/Globals/Parameters propios.
+# Instrucciones de fusion: ver README.md de esta carpeta (seccion "Fusion en mvp/aws").
+# Resumen: copiar los tres recursos de abajo dentro de la seccion `Resources:` del
+# template principal (stack cxc-mvp) y ajustar `CodeUri` segun la ruta relativa real.
+#
+# Convenciones del stack: runtime python3.13 arm64, tag project=cxc-mvp, secretos en
+# SSM Parameter Store SecureString bajo /cxc-mvp/* (NO Secrets Manager).
+# =====================================================================================
+
+Resources:
+
+  # --- DLQ de la cola de eventos de IA (mensajes que fallaron 3 veces) ---------------
+  IaEventsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: cxc-mvp-ia-events-dlq
+      MessageRetentionPeriod: 1209600  # 14 dias para inspeccion post-mortem
+      Tags:
+        - Key: project
+          Value: cxc-mvp
+
+  # --- Cola de eventos de IA (el ingest del flujo principal publica aqui los eventos
+  #     del trigger de Zendesk de tickets nuevos/comentarios para el agente) ----------
+  IaEventsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: cxc-mvp-ia-events
+      VisibilityTimeout: 120  # ~6x el Timeout de la funcion (regla SAM/SQS)
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt IaEventsDeadLetterQueue.Arn
+        maxReceiveCount: 3
+      Tags:
+        - Key: project
+          Value: cxc-mvp
+
+  # --- Lambda del agente WISMO -------------------------------------------------------
+  IaAgentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: cxc-mvp-ia-agent
+      Description: Agente IA WISMO (Bedrock Haiku 4.5) que responde tickets de Zendesk
+      # Ajustar al fusionar: ruta relativa desde mvp/aws/ hacia esta carpeta.
+      CodeUri: ../agent/
+      Handler: app.lambda_handler
+      Runtime: python3.13
+      Architectures:
+        - arm64
+      Timeout: 20          # 1 llamada a ordenes (5s) + 1 a Bedrock + 2-3 PUT a Zendesk
+      MemorySize: 256
+      Environment:
+        Variables:
+          ORDERS_API_BASE_URL: "{{resolve:ssm:/cxc-mvp/orders-api/base-url}}"
+          ZENDESK_SUBDOMAIN: "{{resolve:ssm:/cxc-mvp/zendesk/subdomain}}"
+          ZENDESK_EMAIL: "{{resolve:ssm:/cxc-mvp/zendesk/email}}"
+          BEDROCK_MODEL_ID: us.anthropic.claude-haiku-4-5-20251001-v1:0
+          LOG_LEVEL: INFO
+          # ORDERS_API_TOKEN y ZENDESK_API_TOKEN NO van aqui a proposito: son
+          # SecureString en /cxc-mvp/* y CloudFormation NO resuelve
+          # {{resolve:ssm-secure:...}} en variables de entorno de Lambda.
+          # app.py los lee en runtime via boto3 (cacheados por contenedor).
+      Events:
+        IaEvents:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt IaEventsQueue.Arn
+            BatchSize: 5
+            FunctionResponseTypes:
+              - ReportBatchItemFailures  # app.py devuelve batchItemFailures
+      Policies:
+        - SQSPollerPolicy:
+            QueueName: !GetAtt IaEventsQueue.QueueName
+        - Statement:
+            - Sid: ReadCxcMvpSecrets
+              Effect: Allow
+              Action:
+                - ssm:GetParameter
+              Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cxc-mvp/*
+            - Sid: InvokeBedrockHaiku
+              Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              # El inference profile us.* enruta cross-region: se necesita permiso sobre
+              # el profile Y sobre los foundation models subyacentes. Para el MVP se deja
+              # acotado por patron de nombre; endurecer a ARNs exactos en produccion.
+              Resource:
+                - !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.anthropic.claude-haiku-4-5-20251001-v1:0
+                - arn:aws:bedrock:*::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0
+      Tags:
+        project: cxc-mvp
